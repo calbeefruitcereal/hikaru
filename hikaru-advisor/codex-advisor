@@ -139,15 +139,32 @@ def forward_input(pipe, advisor):
         pass  # Codex closed its input first.
 
 
+def set_binary_stdio():
+    if os.name == "nt":
+        import msvcrt
+
+        for stream in (sys.stdin, sys.stdout):
+            msvcrt.setmode(stream.fileno(), os.O_BINARY)
+
+
 def proxy(command, replacement_for):
+    set_binary_stdio()
     advisor = Advisor(replacement_for)
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def forward_signal(signum, _frame):
-        process.send_signal(signum)
+        if os.name == "nt" and signum == signal.SIGINT:
+            process.terminate()
+            return
+        try:
+            process.send_signal(signum)
+        except (OSError, ValueError):
+            process.terminate()
 
-    for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, forward_signal)
+    for name in ("SIGHUP", "SIGINT", "SIGTERM"):
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            signal.signal(signum, forward_signal)
     threading.Thread(target=forward_input, args=(process.stdin, advisor), daemon=True).start()
     try:
         with process.stdout:
@@ -155,7 +172,7 @@ def proxy(command, replacement_for):
     except OSError:
         process.terminate()
     status = process.wait()
-    if status < 0:
+    if status < 0 and os.name != "nt":
         signum = -status
         if signum != signal.SIGKILL:
             signal.signal(signum, signal.SIG_DFL)
@@ -164,13 +181,26 @@ def proxy(command, replacement_for):
     return status
 
 
+def is_self_executable(executable):
+    script = os.path.abspath(__file__)
+    candidates = [script, os.path.join(os.path.dirname(script), "codex-advisor.cmd")]
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            try:
+                if os.path.samefile(executable, candidate):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def main():
     executable = shutil.which(os.environ.get("ADVISOR_CODEX", "codex"))
     if not executable:
         print("codex-advisor: Codex executable unavailable", file=sys.stderr)
         return 127
     try:
-        if os.path.samefile(executable, __file__):
+        if is_self_executable(executable):
             print("codex-advisor: Codex executable points to this launcher", file=sys.stderr)
             return 126
         command = [executable, *sys.argv[1:]]
@@ -182,6 +212,8 @@ def main():
                 pass  # Run unmodified if the companion module is unavailable.
             else:
                 return proxy(command, replacement_for)
+        if os.name == "nt":
+            return subprocess.call(command)
         os.execv(executable, command)
     except OSError:
         print("codex-advisor: unable to launch Codex", file=sys.stderr)
