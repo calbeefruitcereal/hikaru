@@ -110,6 +110,9 @@ agy --version
 |---|---|---|
 | `ADVISOR_AGY` | `agy` | 指定真正的 `agy.exe` 絕對路徑（具自指防護，不可指向 proxy 本身） |
 | `ADVISOR_PYTHON` | 自動偵測 `py -3` / `python` | 指定 `python.exe` 絕對路徑，避開 WindowsApps stub |
+| `ADVISOR_MODEL` | `gemini-4-neon-low` | 覆寫側車模型（若該模型存在於 `availableModels` 則切換；設 `auto` 可退回 Orca 預設） |
+| `ADVISOR_MAX_CHARS` | `215` | 串流輸出安全截斷字數上限（低於 Orca 220 字硬門檻，避免整則被丟棄；設 `0` 關閉） |
+| `ADVISOR_MAX_WORDS` | `26` | 串流輸出空白詞數上限（低於 Orca 28 詞硬門檻；設 `0` 關閉） |
 | `ADVISOR_POOL` | `1` | 設為 `0` 可關閉 `sessionId` 重用（用於對照快取） |
 | `ADVISOR_SWAP` | `1` | 設為 `0` 可關閉 `prompt.txt` 替換（保留 Orca 原生提示詞） |
 | `ADVISOR_MAX_REUSE` | `15` | 單一底層 `real_sid` 最大重用輪數，達上限自動輪換 |

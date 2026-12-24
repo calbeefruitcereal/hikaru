@@ -120,6 +120,10 @@ class SidecarProxy:
         self.swap_enabled = os.environ.get("ADVISOR_SWAP", "1") != "0"
         self.disable_override = os.environ.get("ADVISOR_DISABLE_OVERRIDE") == "1"
         self.max_reuse = max(1, int(os.environ.get("ADVISOR_MAX_REUSE", "15")))
+        raw_model = os.environ.get("ADVISOR_MODEL", "gemini-4-neon-low").strip()
+        self.model_override = None if raw_model.lower() in ("", "auto", "none", "off") else raw_model
+        self.max_chars = max(0, int(os.environ.get("ADVISOR_MAX_CHARS", "215")))
+        self.max_words = max(0, int(os.environ.get("ADVISOR_MAX_WORDS", "26")))
         self.prompt_file = Path(os.environ.get("ADVISOR_PROMPT_FILE", str(DEFAULT_PROMPT_FILE)))
         self.override_file = Path(os.environ.get("ADVISOR_OVERRIDE_FILE", str(DEFAULT_OVERRIDE_FILE)))
 
@@ -132,7 +136,9 @@ class SidecarProxy:
         self.real_sid = None
         self.real_cwd = None
         self.cached_new_result = None
+        self.available_models = set()
         self.configured_model = None
+        self.orca_requested_model = None
         self.reuse_turns = 0
         self.active_virtual_sid = None
         self.tainted = False
@@ -141,10 +147,11 @@ class SidecarProxy:
 
         # In-flight RPC tracking
         self.pending_new = {}  # rpc_id -> {started, cwd}
-        self.pending_set_model = {}  # rpc_id -> {modelId}
+        self.pending_set_model = {}  # rpc_id -> {modelId, orcaModelId}
         self.pending_prompt = {}  # rpc_id -> {v_sid, real_sid, started, swapped, mode, reuse_turn, prompt_chars}
         self.pending_thought_gate = {}  # internal_id -> original response dict to release to Orca
         self.chunks = {}  # real_sid -> list[str]
+        self.sent_stream = {}  # real_sid -> str already forwarded to Orca (normalized)
 
     def _file_sha256(self, path: Path):
         try:
@@ -184,6 +191,41 @@ class SidecarProxy:
     def _send_raw_to_orca(self, raw: bytes):
         with self.orca_write_lock:
             write_all(self.orca_fd, raw)
+
+    def _resolve_target_model(self, orca_model):
+        if self.model_override:
+            if not self.available_models or self.model_override in self.available_models:
+                return self.model_override
+        return orca_model
+
+    def _clip_chunk_for_orca(self, sid, clean_text):
+        """Enforce Orca sidecar's <=220 chars / <=28 words limits via streaming truncation."""
+        if not clean_text or (self.max_chars == 0 and self.max_words == 0):
+            return clean_text
+        # Normalize newlines/whitespace so streamed length matches Orca's normalizeLine
+        piece = re.sub(r"\s+", " ", clean_text)
+        with self.state_lock:
+            prev = self.sent_stream.get(sid, "")
+            if not prev:
+                piece = piece.lstrip()
+            elif prev.endswith(" ") and piece.startswith(" "):
+                piece = piece[1:]
+            if not piece:
+                return ""
+            candidate = prev + piece
+            # Clip by char budget
+            if self.max_chars > 0 and len(candidate) > self.max_chars:
+                candidate = candidate[: self.max_chars]
+            # Clip by whitespace-delimited word budget
+            if self.max_words > 0:
+                words = candidate.split()
+                if len(words) > self.max_words:
+                    candidate = " ".join(words[: self.max_words])
+            if len(candidate) <= len(prev):
+                return ""
+            delta = candidate[len(prev) :]
+            self.sent_stream[sid] = candidate
+            return delta
 
     def _next_internal_id(self, prefix):
         self.internal_seq += 1
@@ -289,16 +331,19 @@ class SidecarProxy:
                     self.active_virtual_sid = v_sid
                     synth = copy.deepcopy(self.cached_new_result)
                     synth["sessionId"] = v_sid
-                    if self.configured_model and isinstance(synth.get("models"), dict):
-                        synth["models"]["currentModelId"] = self.configured_model
+                    reported_model = self.orca_requested_model or self.configured_model
+                    if reported_model and isinstance(synth.get("models"), dict):
+                        synth["models"]["currentModelId"] = reported_model
                     reuse_idx = self.reuse_turns
                 else:
                     # Drop stale pooled session if any before opening a fresh one
                     stale_real = self.real_sid
                     self.real_sid = None
                     self.cached_new_result = None
+                    self.available_models = set()
                     self.active_virtual_sid = None
                     self.configured_model = None
+                    self.orca_requested_model = None
                     self.reuse_turns = 0
                     self.tainted = False
                     self.prompt_sig = cur_prompt_sig
@@ -327,20 +372,32 @@ class SidecarProxy:
 
         if method in ("session/set_model", "session/set_config_option") and rpc_id is not None:
             sid = params.get("sessionId")
-            target_model = params.get("modelId") if method == "session/set_model" else (
+            orca_model = params.get("modelId") if method == "session/set_model" else (
                 params.get("value") if params.get("configId") == "model" else None
             )
             with self.state_lock:
                 is_pooled = self.real_sid is not None and sid in (self.active_virtual_sid, self.real_sid)
-                if is_pooled and target_model and target_model == self.configured_model:
+                effective_model = self._resolve_target_model(orca_model) if orca_model else None
+                if is_pooled and effective_model and effective_model == self.configured_model:
+                    if orca_model:
+                        self.orca_requested_model = orca_model
                     skip_forward = True
                 else:
                     skip_forward = False
                     if is_pooled:
                         params["sessionId"] = self.real_sid
                         msg["params"] = params
-                    if target_model:
-                        self.pending_set_model[rpc_id] = {"modelId": target_model, "real_sid": self.real_sid}
+                    if effective_model:
+                        if method == "session/set_model":
+                            params["modelId"] = effective_model
+                        else:
+                            params["value"] = effective_model
+                        msg["params"] = params
+                        self.pending_set_model[rpc_id] = {
+                            "modelId": effective_model,
+                            "orcaModelId": orca_model,
+                            "real_sid": self.real_sid,
+                        }
 
             if skip_forward:
                 self._send_to_orca({"jsonrpc": "2.0", "id": rpc_id, "result": {}}, ending)
@@ -382,6 +439,7 @@ class SidecarProxy:
             if matched_sug:
                 with self.state_lock:
                     self.chunks[real_sid] = []
+                    self.sent_stream[real_sid] = ""
                     self.pending_prompt[rpc_id] = {
                         "v_sid": v_sid,
                         "real_sid": real_sid,
@@ -494,7 +552,7 @@ class SidecarProxy:
                 self._send_to_orca(deferred, ending)
             return
 
-        # Rewrite sessionId and strip markdown on notifications from real_sid -> active_virtual_sid
+        # Rewrite sessionId, strip markdown, and enforce safe length on notifications
         if method == "session/update":
             params = msg.get("params") or {}
             sid = params.get("sessionId")
@@ -505,14 +563,18 @@ class SidecarProxy:
                 if c.get("type") == "text":
                     raw_text = c.get("text", "")
                     clean_text = strip_markdown(raw_text)
-                    if clean_text != raw_text:
-                        c["text"] = clean_text
+                    clipped = self._clip_chunk_for_orca(sid, clean_text)
+                    with self.state_lock:
+                        if sid in self.chunks:
+                            self.chunks[sid].append(clipped)
+                    if not clipped:
+                        # Drop overflow chunk so Orca never rejects the suggestion for >220 chars
+                        return
+                    if clipped != raw_text:
+                        c["text"] = clipped
                         u["content"] = c
                         params["update"] = u
                         modified = True
-                    with self.state_lock:
-                        if sid in self.chunks:
-                            self.chunks[sid].append(clean_text)
             with self.state_lock:
                 if self.real_sid and sid == self.real_sid and self.active_virtual_sid and self.active_virtual_sid != sid:
                     params["sessionId"] = self.active_virtual_sid
@@ -538,11 +600,18 @@ class SidecarProxy:
             if isinstance(result, dict) and result.get("sessionId"):
                 real_sid = result["sessionId"]
                 models = result.get("models") or {}
+                avail = {
+                    m.get("modelId")
+                    for m in (models.get("availableModels") or [])
+                    if isinstance(m, dict) and m.get("modelId")
+                }
                 with self.state_lock:
                     self.real_sid = real_sid
                     self.real_cwd = new_info["cwd"]
                     self.cached_new_result = copy.deepcopy(result)
+                    self.available_models = avail
                     self.configured_model = models.get("currentModelId")
+                    self.orca_requested_model = None
                     self.active_virtual_sid = real_sid
                     self.reuse_turns = 0
                     self.tainted = False
@@ -563,10 +632,13 @@ class SidecarProxy:
             with self.state_lock:
                 if ok and self.real_sid:
                     self.configured_model = model_info["modelId"]
+                    if model_info.get("orcaModelId"):
+                        self.orca_requested_model = model_info["orcaModelId"]
                 real_sid = self.real_sid
             self._log({
                 "event": "session_set_model",
                 "modelId": model_info["modelId"],
+                "orcaModelId": model_info.get("orcaModelId"),
                 "ok": ok,
             })
             if ok and real_sid:
