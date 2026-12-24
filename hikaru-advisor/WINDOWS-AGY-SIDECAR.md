@@ -41,7 +41,8 @@ Proxy 在中間做一層透明映射：
    - 收到 `agy.exe` 回傳的 `session/update`（`agent_message_chunk`）時，把 `params.sessionId` **改寫回該輪的虛擬 `v_sid`**，讓 Orca 嚴格比對通過、正常顯示灰字。
 3. **安全輪換與異常保護**：
    - 預設每 15 輪（`ADVISOR_MAX_REUSE`）自動關閉舊 `real_sid` 並開新 session，避免上下文無限膨脹。
-   - 若偵測到 `prompt.txt` 修改（mtime / size 變動）、或遇 `session/cancel`／錯誤／`rate_limit`，立刻關閉舊 session 輪換。
+   - **Hot Reload（熱重載）**：每次 `session/new` 比對 `prompt.txt` 與 `prompt-override.txt` 的內容 SHA-256，只要檔案新增、修改（即使字數不變）或刪除，立刻自動關閉舊 `real_sid` 並以新提示詞開新 session，無須重啟 Orca 或側車。
+   - 若遇 `session/cancel`／錯誤／`rate_limit`，立刻關閉舊 session 輪換。
    - 預設**不寫任何 log 到磁碟**（不保存建議與對話），僅在手動設定 `ADVISOR_LOG=<路徑>` 時輸出 JSONL 診斷紀錄。
 
 ---
@@ -98,7 +99,7 @@ agy --version
 3. 若原本背景已有舊的側車行程（命令列含 `acp-text-task-homes`），等它閒置 5 分鐘自動回收，或結束該側車行程（勿動主對話行程），下一輪回覆後 Orca 即會透過 `agy-advisor-proxy.cmd` 啟動新側車。
 
 ### 4.3 調整提示詞與還原
-- **改提示詞**：直接以 UTF-8 編輯同目錄 `prompt.txt`。Proxy 會自動偵測檔案變更並在下一輪輪換 session，不需重啟 Orca。
+- **改提示詞（支援 Hot Reload）**：直接以 UTF-8 編輯同目錄 `prompt.txt` 並存檔。Proxy 以內容 SHA-256 即時偵測變動（含同字數修改、新增或刪除），下一輪建議自動輪換 session 套用新提示詞，無須重啟 Orca 或側車。
 - **還原**：將 Orca 設定中的 Antigravity「命令」清空或改回 `agy` 即可。
 
 ---

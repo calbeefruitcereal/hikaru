@@ -16,6 +16,7 @@
 """
 
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -131,14 +132,17 @@ class SidecarProxy:
         self.pending_thought_gate = {}  # internal_id -> original response dict to release to Orca
         self.chunks = {}  # real_sid -> list[str]
 
-    def _prompt_signature(self):
-        if not self.swap_enabled:
-            return None
+    def _file_sha256(self, path: Path):
         try:
-            st = self.prompt_file.stat()
-            return (st.st_mtime_ns, st.st_size)
+            data = path.read_bytes()
+            return hashlib.sha256(data).hexdigest()
         except OSError:
             return None
+
+    def _prompt_signature(self):
+        prompt_hash = self._file_sha256(self.prompt_file) if self.swap_enabled else None
+        override_hash = None if self.disable_override else self._file_sha256(self.override_file)
+        return (prompt_hash, override_hash)
 
     def _log(self, record):
         if self.log_path is None:
