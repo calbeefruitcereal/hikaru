@@ -24,6 +24,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -33,6 +34,7 @@ STATE_OPEN = "<conversation_state>"
 STATE_CLOSE = "</conversation_state>"
 DEFAULT_PROMPT_FILE = Path(__file__).resolve().with_name("prompt.txt")
 DEFAULT_OVERRIDE_FILE = Path(__file__).resolve().with_name("prompt-override.txt")
+DEFAULT_MODEL_STATE_FILE = Path(tempfile.gettempdir()) / "agy-advisor-last-model.txt"
 
 
 MD_HEADING_RE = re.compile(r"(?m)^#{1,6}\s+")
@@ -59,6 +61,30 @@ def strip_markdown(text: str) -> str:
     text = MD_HEADING_RE.sub("", text)
     text = text.replace("**", "").replace("__", "").replace("`", "")
     return text
+
+
+def get_model_state_file() -> Path:
+    custom = os.environ.get("ADVISOR_MODEL_STATE_FILE")
+    return Path(custom) if custom else DEFAULT_MODEL_STATE_FILE
+
+
+def write_last_main_model(model_id: str):
+    if not model_id or not isinstance(model_id, str):
+        return
+    try:
+        path = get_model_state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(model_id.strip(), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_last_main_model():
+    try:
+        text = get_model_state_file().read_text(encoding="utf-8").strip()
+        return text or None
+    except OSError:
+        return None
 
 
 def is_acp_mode(args):
@@ -160,6 +186,7 @@ class SidecarProxy:
         self.cached_new_result = None
         self.available_models = set()
         self.default_model = None
+        self.bound_source_model = None
         self.configured_model = None
         self.orca_requested_model = None
         self.reuse_turns = 0
@@ -220,10 +247,12 @@ class SidecarProxy:
             if not self.available_models or self.model_override in self.available_models:
                 return self.model_override
             return orca_model
-        if self.model_mode == "follow" and self.default_model:
-            low = to_low_model_variant(self.default_model, self.available_models)
-            if low:
-                return low
+        if self.model_mode == "follow":
+            source_model = read_last_main_model() or self.default_model
+            if source_model:
+                low = to_low_model_variant(source_model, self.available_models)
+                if low:
+                    return low
         return orca_model
 
     def _clip_chunk_for_orca(self, sid, clean_text):
@@ -343,14 +372,21 @@ class SidecarProxy:
         if method == "session/new" and rpc_id is not None:
             cwd = params.get("cwd")
             cur_prompt_sig = self._prompt_signature()
+            cur_source_model = read_last_main_model() if self.model_mode == "follow" else None
             with self.state_lock:
                 prompt_changed = self.prompt_sig != cur_prompt_sig
+                model_changed = (
+                    self.model_mode == "follow"
+                    and cur_source_model is not None
+                    and self.bound_source_model != cur_source_model
+                )
                 can_reuse = (
                     self.pool_enabled
                     and self.real_sid is not None
                     and self.cached_new_result is not None
                     and not self.tainted
                     and not prompt_changed
+                    and not model_changed
                     and self.reuse_turns < self.max_reuse
                     and (self.real_cwd is None or cwd == self.real_cwd)
                 )
@@ -370,6 +406,7 @@ class SidecarProxy:
                     self.cached_new_result = None
                     self.available_models = set()
                     self.default_model = None
+                    self.bound_source_model = cur_source_model
                     self.active_virtual_sid = None
                     self.configured_model = None
                     self.orca_requested_model = None
@@ -762,6 +799,73 @@ def run_sidecar_proxy(command):
     return status
 
 
+def run_main_chat_observer(command):
+    """Pass main ACP chat straight through untouched while recording its active model for the sidecar."""
+    set_binary_stdio()
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def forward_signal(signum, _frame):
+        if os.name == "nt" and signum == signal.SIGINT:
+            process.terminate()
+            return
+        try:
+            process.send_signal(signum)
+        except (OSError, ValueError):
+            process.terminate()
+
+    for name in ("SIGHUP", "SIGINT", "SIGTERM"):
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            signal.signal(signum, forward_signal)
+
+    def sniff_model_from_line(raw_line: bytes):
+        if b"set_model" not in raw_line and b"set_config_option" not in raw_line:
+            return
+        try:
+            msg = json.loads(raw_line)
+        except Exception:
+            return
+        if not isinstance(msg, dict):
+            return
+        m = msg.get("method")
+        p = msg.get("params") or {}
+        if m == "session/set_model" and p.get("modelId"):
+            write_last_main_model(p["modelId"])
+        elif m == "session/set_config_option" and p.get("configId") == "model" and p.get("value"):
+            write_last_main_model(p["value"])
+
+    def pump_in():
+        try:
+            with process.stdin, open(sys.stdin.fileno(), "rb", closefd=False) as source:
+                fd = process.stdin.fileno()
+                for line in source:
+                    write_all(fd, line)
+                    sniff_model_from_line(line)
+        except OSError:
+            pass
+
+    threading.Thread(target=pump_in, daemon=True).start()
+    try:
+        out_fd = sys.stdout.fileno()
+        with process.stdout:
+            while True:
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                write_all(out_fd, chunk)
+    except OSError:
+        process.terminate()
+
+    status = process.wait()
+    if status < 0 and os.name != "nt":
+        signum = -status
+        if signum != signal.SIGKILL:
+            signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+        return 128 + signum
+    return status
+
+
 def is_self_executable(executable):
     script = os.path.abspath(__file__)
     candidates = [script, os.path.join(os.path.dirname(script), "agy-advisor-proxy.cmd")]
@@ -787,7 +891,9 @@ def main():
         command = [executable, *sys.argv[1:]]
         if is_sidecar_args(sys.argv[1:]):
             return run_sidecar_proxy(command)
-        # Main chats, CLI probes (--version, etc.) pass straight through with zero overhead.
+        if is_acp_mode(sys.argv[1:]):
+            return run_main_chat_observer(command)
+        # Non-ACP CLI probes (--version, etc.) pass straight through with zero overhead.
         if os.name == "nt":
             return subprocess.call(command)
         os.execv(executable, command)

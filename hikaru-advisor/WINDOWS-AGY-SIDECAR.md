@@ -110,7 +110,7 @@ agy --version
 |---|---|---|
 | `ADVISOR_AGY` | `agy` | 指定真正的 `agy.exe` 絕對路徑（具自指防護，不可指向 proxy 本身） |
 | `ADVISOR_PYTHON` | 自動偵測 `py -3` / `python` | 指定 `python.exe` 絕對路徑，避開 WindowsApps stub |
-| `ADVISOR_MODEL` | `follow` | `follow` 自動跟隨 `agy` 預設模型並轉成 `-low` 版本（例如 `gemini-4-neon-high` → `gemini-4-neon-low`）；亦可填具體 `modelId` 鎖定，或設 `auto` 退回 Orca 預設 |
+| `ADVISOR_MODEL` | `follow` | `follow` 自動旁聽主對話選用的模型（透過暫存檔同步，不碰 Orca DB）並轉成同家族 `-low` 版本（例如 `neon-medium` → `neon-low`、`hydrogen-medium` → `hydrogen-low`、`helium-medium` → `helium-low`）；亦可填具體 `modelId` 鎖定，或設 `auto` 退回 Orca 預設 |
 | `ADVISOR_MAX_CHARS` | `215` | 串流輸出安全截斷字數上限（低於 Orca 220 字硬門檻，避免整則被丟棄；設 `0` 關閉） |
 | `ADVISOR_MAX_WORDS` | `26` | 串流輸出空白詞數上限（低於 Orca 28 詞硬門檻；設 `0` 關閉） |
 | `ADVISOR_POOL` | `1` | 設為 `0` 可關閉 `sessionId` 重用（用於對照快取） |
