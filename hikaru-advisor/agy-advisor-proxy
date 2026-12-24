@@ -37,6 +37,19 @@ DEFAULT_OVERRIDE_FILE = Path(__file__).resolve().with_name("prompt-override.txt"
 
 MD_HEADING_RE = re.compile(r"(?m)^#{1,6}\s+")
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+MODEL_TIER_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low)$")
+
+
+def to_low_model_variant(model_id: str, available_models):
+    if not model_id:
+        return None
+    base = MODEL_TIER_SUFFIX_RE.sub("", model_id)
+    low_candidate = f"{base}-low"
+    if not available_models or low_candidate in available_models:
+        return low_candidate
+    if model_id in available_models:
+        return model_id
+    return None
 
 
 def strip_markdown(text: str) -> str:
@@ -120,8 +133,17 @@ class SidecarProxy:
         self.swap_enabled = os.environ.get("ADVISOR_SWAP", "1") != "0"
         self.disable_override = os.environ.get("ADVISOR_DISABLE_OVERRIDE") == "1"
         self.max_reuse = max(1, int(os.environ.get("ADVISOR_MAX_REUSE", "15")))
-        raw_model = os.environ.get("ADVISOR_MODEL", "gemini-4-neon-low").strip()
-        self.model_override = None if raw_model.lower() in ("", "auto", "none", "off") else raw_model
+        raw_model = os.environ.get("ADVISOR_MODEL", "follow").strip()
+        low_raw = raw_model.lower()
+        if low_raw in ("", "follow", "default"):
+            self.model_mode = "follow"
+            self.model_override = None
+        elif low_raw in ("auto", "none", "off"):
+            self.model_mode = "orca"
+            self.model_override = None
+        else:
+            self.model_mode = "explicit"
+            self.model_override = raw_model
         self.max_chars = max(0, int(os.environ.get("ADVISOR_MAX_CHARS", "215")))
         self.max_words = max(0, int(os.environ.get("ADVISOR_MAX_WORDS", "26")))
         self.prompt_file = Path(os.environ.get("ADVISOR_PROMPT_FILE", str(DEFAULT_PROMPT_FILE)))
@@ -137,6 +159,7 @@ class SidecarProxy:
         self.real_cwd = None
         self.cached_new_result = None
         self.available_models = set()
+        self.default_model = None
         self.configured_model = None
         self.orca_requested_model = None
         self.reuse_turns = 0
@@ -193,9 +216,14 @@ class SidecarProxy:
             write_all(self.orca_fd, raw)
 
     def _resolve_target_model(self, orca_model):
-        if self.model_override:
+        if self.model_mode == "explicit" and self.model_override:
             if not self.available_models or self.model_override in self.available_models:
                 return self.model_override
+            return orca_model
+        if self.model_mode == "follow" and self.default_model:
+            low = to_low_model_variant(self.default_model, self.available_models)
+            if low:
+                return low
         return orca_model
 
     def _clip_chunk_for_orca(self, sid, clean_text):
@@ -341,6 +369,7 @@ class SidecarProxy:
                     self.real_sid = None
                     self.cached_new_result = None
                     self.available_models = set()
+                    self.default_model = None
                     self.active_virtual_sid = None
                     self.configured_model = None
                     self.orca_requested_model = None
@@ -610,6 +639,7 @@ class SidecarProxy:
                     self.real_cwd = new_info["cwd"]
                     self.cached_new_result = copy.deepcopy(result)
                     self.available_models = avail
+                    self.default_model = models.get("currentModelId")
                     self.configured_model = models.get("currentModelId")
                     self.orca_requested_model = None
                     self.active_virtual_sid = real_sid
