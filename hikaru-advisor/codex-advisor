@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Select the Advisor prompt and model only for Orca composer predictions."""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+
+
+def is_stdio_server(args):
+    # Recognize the launcher options without mistaking a flag value or a prompt
+    # for the app-server subcommand. Leave unfamiliar CLI forms to Codex.
+    config_options = {"-c", "--config", "--enable", "--disable"}
+    server_options = {
+        "--log-dir", "--startup-client-info", "--cloud-skills-snapshot",
+        "--code-mode-host", "--ws-auth", "--ws-token-file", "--ws-token-sha256",
+        "--ws-issuer", "--ws-audience", "--ws-jwks-url", "--ws-clock-skew-seconds",
+    }
+    server = False
+    arguments = iter(args)
+    for arg in arguments:
+        option, equals, value = arg.partition("=")
+        if arg == "app-server" and not server:
+            server = True
+        elif arg == "--strict-config" or (not server and arg == "--no-daemon"):
+            continue
+        elif arg.startswith("-c") and not arg.startswith("--") and arg != "-c":
+            continue  # Attached short config override: -cKEY=VALUE
+        elif option in config_options or (server and option in server_options | {"--listen"}):
+            if not equals:
+                value = next(arguments, None)
+            if value is None or (option == "--listen" and value != "stdio://"):
+                return False
+        elif server and arg in {"--stdio", "--analytics-default-enabled", "--startup-sign-out"}:
+            continue
+        else:
+            return False
+    return server
+
+
+# Orca compares JavaScript string lengths, so a non-BMP character uses two units.
+MAX_SUGGESTION_UNITS = 1000
+
+
+def encode_message(message, line):
+    ending = b"\r\n" if line.endswith(b"\r\n") else b"\n" if line.endswith(b"\n") else b""
+    return json.dumps(message, separators=(",", ":"), allow_nan=False).encode("ascii") + ending
+
+
+class Advisor:
+    def __init__(self, replacement_for):
+        self.replacement_for = replacement_for
+        self.pending = set()
+        self.lock = threading.Lock()
+
+    def request(self, line):
+        message = json.loads(line)
+        if not isinstance(message, dict) or message.get("method") != "thread/sample":
+            return line
+        if message.get("jsonrpc", "2.0") != "2.0" or type(message.get("id")) not in (int, str):
+            return line
+        params = message.get("params")
+        if not isinstance(params, dict):
+            return line
+        if params.get("threadSource") != "composer_predictions" or params.get("turnTrigger") != "composer_predictions":
+            return line
+        metadata = params.get("responsesapiClientMetadata")
+        if not isinstance(metadata, dict) or metadata.get("generation_trigger") != "composer_prediction":
+            return line
+        for key in ("threadId", "expectedTurnId"):
+            identifier = params.get(key)
+            if not isinstance(identifier, str) or not identifier.strip():
+                return line
+        prompt = params.get("prompt")
+        if not isinstance(prompt, str):
+            return line
+        replacement = self.replacement_for(prompt)
+        if not isinstance(replacement, str) or replacement == prompt:
+            return line
+
+        params.update(prompt=replacement, model="gpt-6.3-astra", effort="low")
+        output = encode_message(message, line)
+        # Register before forwarding. Multiple samples may finish out of order.
+        with self.lock:
+            self.pending.add(message["id"])
+        return output
+
+    def response(self, line):
+        with self.lock:
+            if not self.pending:
+                return line
+        message = json.loads(line)
+        if not isinstance(message, dict) or "method" in message:
+            return line
+        request_id = message.get("id")
+        if type(request_id) not in (int, str) or not ("result" in message or "error" in message):
+            return line
+        with self.lock:
+            if request_id not in self.pending:
+                return line
+            self.pending.remove(request_id)
+
+        result = message.get("result")
+        if "error" in message or not isinstance(result, dict):
+            return line
+        text = result.get("text")
+        if not isinstance(text, str):
+            return line
+        encoded = text.encode("utf-16-le")
+        boundary = MAX_SUGGESTION_UNITS * 2
+        if len(encoded) > boundary:
+            # Drop a trailing half of a surrogate pair at the boundary.
+            result["text"] = encoded[:boundary].decode("utf-16-le", errors="ignore")
+            line = encode_message(message, line)
+        return line
+
+
+def relay(source, destination, transform):
+    for line in source:
+        try:
+            output = transform(line)
+        except Exception:
+            # Malformed messages and unavailable prompts pass through unchanged.
+            output = line
+        remaining = memoryview(output)
+        while remaining:
+            remaining = remaining[os.write(destination, remaining):]
+
+
+def forward_input(pipe, advisor):
+    # A private reader lets the process exit while Orca still has stdin open.
+    try:
+        with pipe, open(sys.stdin.fileno(), "rb", closefd=False) as source:
+            relay(source, pipe.fileno(), advisor.request)
+    except OSError:
+        pass  # Codex closed its input first.
+
+
+def proxy(command, replacement_for):
+    advisor = Advisor(replacement_for)
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def forward_signal(signum, _frame):
+        process.send_signal(signum)
+
+    for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, forward_signal)
+    threading.Thread(target=forward_input, args=(process.stdin, advisor), daemon=True).start()
+    try:
+        with process.stdout:
+            relay(process.stdout, sys.stdout.fileno(), advisor.response)
+    except OSError:
+        process.terminate()
+    status = process.wait()
+    if status < 0:
+        signum = -status
+        if signum != signal.SIGKILL:
+            signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+        return 128 + signum
+    return status
+
+
+def main():
+    executable = shutil.which(os.environ.get("ADVISOR_CODEX", "codex"))
+    if not executable:
+        print("codex-advisor: Codex executable unavailable", file=sys.stderr)
+        return 127
+    try:
+        if os.path.samefile(executable, __file__):
+            print("codex-advisor: Codex executable points to this launcher", file=sys.stderr)
+            return 126
+        command = [executable, *sys.argv[1:]]
+        if is_stdio_server(sys.argv[1:]):
+            sys.dont_write_bytecode = True
+            try:
+                from advisor import replacement_for
+            except Exception:
+                pass  # Run unmodified if the companion module is unavailable.
+            else:
+                return proxy(command, replacement_for)
+        os.execv(executable, command)
+    except OSError:
+        print("codex-advisor: unable to launch Codex", file=sys.stderr)
+        return 126
+
+
+if __name__ == "__main__":
+    sys.exit(main())
