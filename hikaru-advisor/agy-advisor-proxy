@@ -196,12 +196,18 @@ class SidecarProxy:
                 pass
 
         if reuse_turn > 0:
+            if custom_rules:
+                compact = (
+                    "（新的獨立對話狀態，忽略前面幾則；嚴格依照第一則的規則，只看以下最新狀態擬稿，不要替使用者做決定，只輸出訊息正文或 NO_PREDICTION）\n\n"
+                    f"{state_xml}\n"
+                )
+                return compact, True, "prompt_reuse"
             compact = (
                 "（新的獨立對話狀態，忽略前面幾則，只根據以下最新狀態輸出）\n\n"
                 f"{state_xml}\n\n"
                 f"{SUGGESTION_MARKER}"
             )
-            return compact, bool(custom_rules), ("prompt_reuse" if custom_rules else "native_reuse")
+            return compact, False, "native_reuse"
 
         if custom_rules:
             swapped = (
