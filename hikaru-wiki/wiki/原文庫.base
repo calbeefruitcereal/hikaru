@@ -1,0 +1,58 @@
+filters:
+  and:
+    - 'file.inFolder("wiki/原文")'
+    - 'file.ext == "md"'
+properties:
+  file.name:
+    displayName: 原文
+  note.summary:
+    displayName: 摘要與限制
+views:
+  - type: table
+    name: 全部
+    order:
+      - file.name
+      - 主題
+      - 收錄
+      - 資料日期
+      - summary
+      - 網址
+    sort:
+      - property: 資料日期
+        direction: DESC
+      - property: file.name
+        direction: ASC
+  - type: table
+    name: 全文與網頁
+    filters:
+      and:
+        - 'note.收錄 != "摘錄"'
+    order:
+      - file.name
+      - 主題
+      - 收錄
+      - 資料日期
+      - summary
+      - 網址
+    sort:
+      - property: 資料日期
+        direction: DESC
+      - property: file.name
+        direction: ASC
+  - type: table
+    name: 只有摘錄
+    filters:
+      and:
+        - 'note.收錄 == "摘錄"'
+    order:
+      - file.name
+      - 主題
+      - 收錄
+      - 資料日期
+      - summary
+      - 網址
+    sort:
+      - property: 資料日期
+        direction: DESC
+      - property: file.name
+        direction: ASC

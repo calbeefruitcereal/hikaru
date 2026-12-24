@@ -1,0 +1,18 @@
+#!/bin/zsh -f
+# Only a private staging directory is exposed to the offline process.
+set -eu
+here=${0:A:h}
+[[ ${1-} =~ '^/private/tmp/wiki-scan[.][[:alnum:]]{8}$' ]] || {
+  echo 'Usage: scan /private/tmp/wiki-scan.XXXXXXXX' >&2
+  exit 2
+}
+[ "$#" = 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || exit 2
+cd /
+exec /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sandbox-exec -D "TOOLS=$here" -D "INPUT=$1" -p '
+(version 1)
+(allow default)
+(deny network* file-write* file-read-data)
+(allow file-read-data (literal "/") (subpath "/opt/homebrew") (subpath "/usr")
+ (subpath "/System") (subpath "/dev") (subpath "/private/etc") (subpath "/bin")
+ (subpath (param "TOOLS")) (subpath (param "INPUT")))
+' /opt/homebrew/bin/python3.13 -ISB "$here/batch.py" "$1"

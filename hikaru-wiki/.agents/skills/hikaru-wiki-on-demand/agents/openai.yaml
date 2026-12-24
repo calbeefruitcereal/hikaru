@@ -1,0 +1,4 @@
+interface:
+  display_name: "Hikaru Wiki 按需補查"
+  short_description: "缺證依授權補查公開來源，沙盒掃描後送審，審完才回覆原代理"
+  default_prompt: "請用 $hikaru-wiki-on-demand 判斷缺口。需要公開證據時依授權交接新分頁補查，依規定隔離取材、沙盒掃描，等我審完資料再回覆原代理。"

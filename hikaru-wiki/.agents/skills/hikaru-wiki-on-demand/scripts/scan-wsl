@@ -1,0 +1,17 @@
+#!/bin/bash
+set -eu
+[[ $# == 1 && $1 =~ ^/tmp/wiki-scan[.][[:alnum:]]{8}$ && -d $1 && ! -L $1 ]] || exit 2
+tools=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ -x /usr/bin/python3.13 && -x /usr/bin/bwrap ]] || exit 2
+args=(--unshare-all --die-with-parent --new-session --clearenv --cap-drop ALL
+      --ro-bind /usr /usr --dev /dev --ro-bind "$tools" /tools --ro-bind "$1" /batch)
+for dir in /lib /lib64 /bin; do
+  if [[ -d $dir ]]; then args+=(--ro-bind "$dir" "$dir"); fi
+done
+# Reserve code 11 for a completed scan with findings. A launcher error is incomplete.
+status=0
+/usr/bin/bwrap "${args[@]}" --remount-ro / /bin/sh -c '
+  /usr/bin/python3.13 -ISB /tools/batch.py /batch
+  case $? in 0) exit 0;; 1) exit 11;; *) exit 2;; esac
+' || status=$?
+case $status in 0) exit 0;; 11) exit 1;; *) exit 2;; esac

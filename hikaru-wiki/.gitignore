@@ -1,0 +1,9 @@
+.DS_Store
+Thumbs.db
+.env
+.env.*
+/PERSONAL-LATEST.md
+/plan/local.md
+/plan/本機工具手冊.md
+/.obsidian/
+/.agents/skills/hikaru-wiki-on-demand/scripts/superagent/
