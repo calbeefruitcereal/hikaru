@@ -19,6 +19,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -32,6 +33,19 @@ STATE_OPEN = "<conversation_state>"
 STATE_CLOSE = "</conversation_state>"
 DEFAULT_PROMPT_FILE = Path(__file__).resolve().with_name("prompt.txt")
 DEFAULT_OVERRIDE_FILE = Path(__file__).resolve().with_name("prompt-override.txt")
+
+
+MD_HEADING_RE = re.compile(r"(?m)^#{1,6}\s+")
+MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+
+
+def strip_markdown(text: str) -> str:
+    if not text:
+        return text
+    text = MD_LINK_RE.sub(r"\1", text)
+    text = MD_HEADING_RE.sub("", text)
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    return text
 
 
 def is_acp_mode(args):
@@ -480,23 +494,33 @@ class SidecarProxy:
                 self._send_to_orca(deferred, ending)
             return
 
-        # Rewrite sessionId on notifications from real_sid -> active_virtual_sid
+        # Rewrite sessionId and strip markdown on notifications from real_sid -> active_virtual_sid
         if method == "session/update":
             params = msg.get("params") or {}
             sid = params.get("sessionId")
             u = params.get("update") or {}
+            modified = False
             if u.get("sessionUpdate") == "agent_message_chunk":
                 c = u.get("content") or {}
                 if c.get("type") == "text":
+                    raw_text = c.get("text", "")
+                    clean_text = strip_markdown(raw_text)
+                    if clean_text != raw_text:
+                        c["text"] = clean_text
+                        u["content"] = c
+                        params["update"] = u
+                        modified = True
                     with self.state_lock:
                         if sid in self.chunks:
-                            self.chunks[sid].append(c.get("text", ""))
+                            self.chunks[sid].append(clean_text)
             with self.state_lock:
                 if self.real_sid and sid == self.real_sid and self.active_virtual_sid and self.active_virtual_sid != sid:
                     params["sessionId"] = self.active_virtual_sid
-                    msg["params"] = params
-                    self._send_to_orca(msg, ending)
-                    return
+                    modified = True
+            if modified:
+                msg["params"] = params
+                self._send_to_orca(msg, ending)
+                return
             self._send_raw_to_orca(raw_line)
             return
 
